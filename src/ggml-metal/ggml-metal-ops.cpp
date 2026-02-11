@@ -378,6 +378,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
             {
                 n_fuse = ggml_metal_op_im2col(ctx, idx);
             } break;
+        case GGML_OP_IM2COL_3D:
+            {
+                n_fuse = ggml_metal_op_im2col_3d(ctx, idx);
+            } break;
         case GGML_OP_CONV_2D:
             {
                 n_fuse = ggml_metal_op_conv_2d(ctx, idx);
@@ -3350,6 +3354,94 @@ int ggml_metal_op_im2col(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
+int ggml_metal_op_im2col_3d(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    GGML_ASSERT(op->src[1]->type == GGML_TYPE_F32);
+    GGML_ASSERT(op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32);
+
+    ggml_tensor * src0 = op->src[0];
+    ggml_tensor * src1 = op->src[1];
+    ggml_tensor * dst  = op;
+
+    GGML_UNUSED(src0);
+    GGML_UNUSED(dst);
+
+    GGML_TENSOR_BINARY_OP_LOCALS
+
+    const int32_t s0 = ((const int32_t *)(op->op_params))[0];
+    const int32_t s1 = ((const int32_t *)(op->op_params))[1];
+    const int32_t s2 = ((const int32_t *)(op->op_params))[2];
+    const int32_t p0 = ((const int32_t *)(op->op_params))[3];
+    const int32_t p1 = ((const int32_t *)(op->op_params))[4];
+    const int32_t p2 = ((const int32_t *)(op->op_params))[5];
+    const int32_t d0 = ((const int32_t *)(op->op_params))[6];
+    const int32_t d1 = ((const int32_t *)(op->op_params))[7];
+    const int32_t d2 = ((const int32_t *)(op->op_params))[8];
+    const int32_t IC = ((const int32_t *)(op->op_params))[9];
+
+    const int64_t N  = ne13 / IC;
+    const int64_t ID = ne12;
+    const int64_t IH = ne11;
+    const int64_t IW = ne10;
+
+    const int64_t KD = ne02;
+    const int64_t KH = ne01;
+    const int64_t KW = ne00;
+
+    const int64_t OD = ne3 / N;
+    const int64_t OH = ne2;
+    const int64_t OW = ne1;
+
+    const int64_t IC_KD_KH_KW = IC * KD * KH * KW;
+    const int64_t N_OD_OH = N * OD * OH;
+
+    ggml_metal_kargs_im2col_3d args = {
+        /*.N   =*/ N,
+        /*.IC  =*/ IC,
+        /*.ID  =*/ ID,
+        /*.IH  =*/ IH,
+        /*.IW  =*/ IW,
+        /*.KD  =*/ KD,
+        /*.KH  =*/ KH,
+        /*.KW  =*/ KW,
+        /*.OD  =*/ OD,
+        /*.OH  =*/ OH,
+        /*.OW  =*/ OW,
+        /*.s0  =*/ s0,
+        /*.s1  =*/ s1,
+        /*.s2  =*/ s2,
+        /*.p0  =*/ p0,
+        /*.p1  =*/ p1,
+        /*.p2  =*/ p2,
+        /*.d0  =*/ d0,
+        /*.d1  =*/ d1,
+        /*.d2  =*/ d2,
+        /*.nb13=*/ nb13,
+        /*.nb12=*/ nb12,
+        /*.nb11=*/ nb11,
+        /*.nb10=*/ nb10,
+    };
+
+    auto pipeline = ggml_metal_library_get_pipeline_im2col_3d(lib, op);
+
+    // Dispatch: threads iterate over IC*KD*KH*KW, grid covers OW and N*OD*OH
+    const int64_t threads_per_tg = std::min((int64_t)ggml_metal_pipeline_max_theads_per_threadgroup(pipeline), IC_KD_KH_KW);
+    const int64_t tg_x = (IC_KD_KH_KW + threads_per_tg - 1) / threads_per_tg;
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         2);
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, tg_x, OW, N_OD_OH, threads_per_tg, 1, 1);
+
+    return 1;
+}
+
 int ggml_metal_op_conv_2d(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
@@ -3593,6 +3685,11 @@ int ggml_metal_op_pad(ggml_metal_op_t ctx, int idx) {
     GGML_TENSOR_LOCALS( int32_t, ne,  op,         ne);
     GGML_TENSOR_LOCALS(uint64_t, nb,  op,         nb);
 
+    const int32_t lp0 = ggml_get_op_params_i32(op, 0);
+    const int32_t lp1 = ggml_get_op_params_i32(op, 2);
+    const int32_t lp2 = ggml_get_op_params_i32(op, 4);
+    const int32_t lp3 = ggml_get_op_params_i32(op, 6);
+
     ggml_metal_kargs_pad args = {
         /*.ne00 =*/ ne00,
         /*.ne01 =*/ ne01,
@@ -3609,7 +3706,11 @@ int ggml_metal_op_pad(ggml_metal_op_t ctx, int idx) {
         /*.nb0  =*/ nb0,
         /*.nb1  =*/ nb1,
         /*.nb2  =*/ nb2,
-        /*.nb3  =*/ nb3
+        /*.nb3  =*/ nb3,
+        /*.lp0  =*/ lp0,
+        /*.lp1  =*/ lp1,
+        /*.lp2  =*/ lp2,
+        /*.lp3  =*/ lp3
     };
 
     auto pipeline = ggml_metal_library_get_pipeline_pad(lib, op);
